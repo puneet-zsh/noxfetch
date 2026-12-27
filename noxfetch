@@ -1,0 +1,1121 @@
+#!/usr/bin/env bash
+# vim: noai:ts=4:sw=4:expandtab
+# shellcheck source=/dev/null
+#
+# NoxFetch: A command-line system information tool for Nox OS.
+# Inspired by and based on Neofetch: https://github.com/dylanaraps/neofetch
+#
+# The MIT License (MIT)
+#
+# Copyright (c) 2015-2021 Dylan Araps
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+version=1.0.0_nyx
+
+sys_locale=${LANG:-C}
+XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-${HOME}/.config}
+PATH=$PATH:/usr/sbin:/sbin
+reset='\e[0m'
+shopt -s nocasematch extglob
+
+# Speed up script by not using unicode.
+LC_ALL=C
+LANG=C
+
+# NoxFetch default config.
+read -rd '' config <<'CONF'
+# NoxFetch config. Comment a line out to hide it, move lines to reorder.
+print_info() {
+    info title
+    info underline
+
+    info "OS" distro
+    info "Host" model
+    info "Kernel" kernel
+    info "Uptime" uptime
+    info "Packages" packages
+    info "Shell" shell
+    info "Resolution" resolution
+    info "DE" de
+    info "WM" wm
+    info "WM Theme" wm_theme
+    info "Theme" theme
+    info "Icons" icons
+    info "Terminal" term
+    info "Terminal Font" term_font
+    info "CPU" cpu
+    info "GPU" gpu
+    info "Memory" memory
+
+    info "Disk" disk
+    info "Battery" battery
+    info "Font" font
+
+    info "Local IP" local_ip
+    # Contacts public_ip_host on every run. Remove the '#' to show it.
+    # info "Public IP" public_ip
+
+    info cols
+}
+
+# Info
+kernel_shorthand="on"      # on, off
+os_arch="on"               # on, off
+uptime_shorthand="on"      # on, tiny, off
+memory_unit="mib"          # mib, gib
+memory_percent="off"       # on, off
+package_managers="on"      # on, tiny, off
+shell_path="off"           # on, off
+shell_version="on"         # on, off
+cpu_cores="logical"        # logical, off
+cpu_speed="on"             # on, off
+gpu_brand="on"             # on, off
+de_version="on"            # on, off
+gtk_shorthand="off"        # on, off
+gtk2="on"                  # on, off
+gtk3="on"                  # on, off
+disk_show=('/')            # mount points, e.g. ('/' '/home')
+public_ip_host="http://ident.me"
+public_ip_timeout=2
+
+# Text
+colors=(distro)            # distro, or 6 numbers: title @ underline subtitle colon info
+bold="on"
+underline_enabled="on"
+underline_char="-"
+separator=":"
+
+# Color blocks
+color_blocks="on"
+block_range=(0 15)
+block_width=3
+block_height=1
+col_offset="auto"
+
+# Logo
+image_source="auto"        # auto (Nox logo) or /path/to/ascii
+ascii_colors=(147)
+ascii_bold="on"
+gap=3
+CONF
+
+# DETECT INFORMATION
+
+get_distro() {
+    local ver
+    ver=$(. /etc/os-release 2>/dev/null; printf %s "$VERSION_ID")
+    distro="Nox OS${ver:+ $ver}"
+    [[ $os_arch == on ]] && distro+=" $kernel_machine"
+}
+
+get_model() {
+    local dmi=/sys/devices/virtual/dmi/id
+    if [[ -f $dmi/product_name ]]; then
+        model="$(< $dmi/sys_vendor) $(< $dmi/product_name)"
+    elif [[ -f /sys/firmware/devicetree/base/model ]]; then
+        model=$(tr -d '\0' < /sys/firmware/devicetree/base/model)
+    fi
+    model=${model//To be filled by O.E.M.}
+    model=${model//System Product Name}
+}
+
+get_title() {
+    user=${USER:-$(id -un || printf %s "${HOME/*\/}")}
+
+    case $title_fqdn in
+        on) hostname=$(hostname -f) ;;
+        *)  hostname=${HOSTNAME:-$(hostname)} ;;
+    esac
+
+    title=${title_color}${bold}${user}${at_color}@${title_color}${bold}${hostname}
+    length=$((${#user} + ${#hostname} + 1))
+}
+
+get_kernel() {
+    case $kernel_shorthand in
+        on) kernel=$kernel_version ;;
+        *)  kernel="$kernel_name $kernel_version" ;;
+    esac
+}
+
+get_uptime() {
+    local s d h m
+    s=$(< /proc/uptime)
+    s=${s/.*}
+    d="$((s / 60 / 60 / 24)) days"
+    h="$((s / 60 / 60 % 24)) hours"
+    m="$((s / 60 % 60)) mins"
+
+    ((${d/ *} == 1)) && d=${d/s}
+    ((${h/ *} == 1)) && h=${h/s}
+    ((${d/ *} == 0)) && unset d
+    ((${h/ *} == 0)) && unset h
+
+    uptime=${d:+$d, }${h:+$h, }$m
+
+    case $uptime_shorthand in
+        tiny)
+            uptime=${uptime/ day?(s)/d}
+            uptime=${uptime/ hour?(s)/h}
+            uptime=${uptime/ mins/m}
+            uptime=${uptime//,}
+        ;;
+        off) uptime=${uptime/mins/minutes} ;;
+    esac
+}
+
+get_packages() {
+    packages=0
+    local managers=() manager_string='' manager n
+
+    has() { type -p "$1" >/dev/null && manager=$1; }
+    pac() { (($1 > 0)) && { managers+=("$1 (${manager})"); manager_string+="${manager}, "; }; }
+    tot() {
+        n=$("$@" | wc -l)
+        ((packages+=n))
+        pac "$n"
+    }
+
+    has pacman     && tot pacman -Qq --color never
+    has dpkg       && tot dpkg-query -f '.\n' -W
+    has xbps-query && tot xbps-query -l
+    has apk        && tot apk info
+    has rpm        && tot rpm -qa
+    has flatpak    && tot flatpak list
+    # 'snap list' prints a header line.
+    has snap && ps -e | grep -qFm 1 snapd && {
+        n=$(($(snap list | wc -l) - 1))
+        ((packages+=n))
+        pac "$n"
+    }
+
+    if ((packages == 0)); then
+        unset packages
+    elif [[ $package_managers == on ]]; then
+        printf -v packages '%s, ' "${managers[@]}"
+        packages=${packages%,*}
+    elif [[ $package_managers == tiny ]]; then
+        packages+=" (${manager_string%,*})"
+    fi
+}
+
+get_shell() {
+    case $shell_path in
+        on)  shell="$SHELL " ;;
+        off) shell="${SHELL##*/} " ;;
+    esac
+
+    [[ $shell_version != on ]] && return
+
+    case ${shell_name:=${SHELL##*/}} in
+        bash)
+            [[ $BASH_VERSION ]] ||
+                BASH_VERSION=$("$SHELL" -c "printf %s \"\$BASH_VERSION\"")
+
+            shell+=${BASH_VERSION/-*}
+        ;;
+
+        sh|ash|dash|es) ;;
+
+        *ksh)
+            shell+=$("$SHELL" -c "printf %s \"\$KSH_VERSION\"")
+            shell=${shell/ * KSH}
+            shell=${shell/version}
+        ;;
+
+        osh)
+            if [[ $OIL_VERSION ]]; then
+                shell+=$OIL_VERSION
+            else
+                shell+=$("$SHELL" -c "printf %s \"\$OIL_VERSION\"")
+            fi
+        ;;
+
+        tcsh)
+            shell+=$("$SHELL" -c "printf %s \$tcsh")
+        ;;
+
+        yash)
+            shell+=$("$SHELL" --version 2>&1)
+            shell=${shell/ $shell_name}
+            shell=${shell/ Yet another shell}
+            shell=${shell/Copyright*}
+        ;;
+
+        nu)
+            shell+=$("$SHELL" -c "version | get version")
+            shell=${shell/ $shell_name}
+        ;;
+
+
+        *)
+            shell+=$("$SHELL" --version 2>&1)
+            shell=${shell/ $shell_name}
+        ;;
+    esac
+
+    # Remove unwanted info.
+    shell=${shell/, version}
+    shell=${shell/xonsh\//xonsh }
+    shell=${shell/options*}
+    shell=${shell/\(*\)}
+}
+
+get_resolution() {
+    if type -p xrandr >/dev/null && [[ $DISPLAY && -z $WAYLAND_DISPLAY ]]; then
+        resolution=$(xrandr --nograb --current |\
+                     awk -F 'connected |\\+|\\(' \
+                         '/ connected.*[0-9]+x[0-9]+\+/ && $2 {printf $2 ", "}')
+        resolution=${resolution/primary }
+    else
+        resolution=
+        for dev in /sys/class/drm/*/modes; do
+            read -r mode _ < "$dev" && resolution+="$mode, "
+        done
+    fi
+    resolution=${resolution%, }
+}
+
+get_de() {
+    ((de_run == 1)) && return
+    ((wm_run != 1)) && get_wm
+
+    de=${XDG_CURRENT_DESKTOP:-${DESKTOP_SESSION##*/}}
+    de=${de/X\-}
+
+    case $de in
+        *xfce*)  de=Xfce4 ;;
+        *mate*)  de=MATE ;;
+        *GNOME*) de=GNOME ;;
+        *KDE*)   de=Plasma ;;
+    esac
+
+    if [[ $de_version == on && $de ]]; then
+        local de_ver=
+        case $de in
+            Plasma*)   de_ver=$(plasmashell --version) ;;
+            MATE*)     de_ver=$(mate-session --version) ;;
+            Xfce*)     de_ver=$(xfce4-session --version) ;;
+            GNOME*)    de_ver=$(gnome-shell --version) ;;
+            *Cinnamon) de_ver=$(cinnamon --version) ;;
+            LXQt*)     de_ver=$(lxqt-session --version) ;;
+        esac
+        de_ver=${de_ver/liblxqt*}
+        de_ver=${de_ver/Copyright*}
+        de_ver=${de_ver/)*}
+        de_ver=${de_ver/* }
+        de+=" $de_ver"
+    fi
+
+    de_run=1
+}
+
+get_wm() {
+    ((wm_run == 1)) && return
+
+    if [[ $DISPLAY ]] && type -p xprop >/dev/null; then
+        id=$(xprop -root -notype _NET_SUPPORTING_WM_CHECK)
+        id=${id##* }
+        wm=$(xprop -id "$id" -notype -len 100 -f _NET_WM_NAME 8t)
+        wm=${wm/*WM_NAME = }
+        wm=${wm/\"}
+        wm=${wm/\"*}
+    fi
+
+    [[ $wm ]] ||
+        wm=$(ps -e | grep -m 1 -o -F -e gnome-shell -e kwin -e sway -e Hyprland \
+                                     -e wayfire -e river -e labwc -e niri -e weston)
+
+    [[ $wm == *gnome-shell* || $wm == *GNOME*Shell* ]] && wm=Mutter
+    wm_run=1
+}
+
+get_wm_theme() {
+    ((wm_run != 1)) && get_wm
+    ((de_run != 1)) && get_de
+
+    case $wm in
+        Mutter*)
+            wm_theme=$(gsettings get org.gnome.shell.extensions.user-theme name)
+            [[ ${wm_theme//\'} ]] ||
+                wm_theme=$(gsettings get org.gnome.desktop.wm.preferences theme)
+        ;;
+        Xfwm4) wm_theme=$(xfconf-query -c xfwm4 -p /general/theme) ;;
+        Metacity*) wm_theme=$(gsettings get org.mate.Marco.general theme) ;;
+        KWin*) wm_theme=$(awk -F= '/^theme=/ {sub(/.*(svg|qml)__/, "", $2); print $2; exit}' \
+                          "$XDG_CONFIG_HOME/kwinrc") ;;
+    esac
+
+    wm_theme=$(trim_quotes "$wm_theme")
+}
+
+kde_config_dir() {
+    # If the user is using KDE get the KDE
+    # configuration directory.
+    if [[ "$kde_config_dir" ]]; then
+        return
+
+    elif type -p kf5-config &>/dev/null; then
+        kde_config_dir="$(kf5-config --path config)"
+
+    elif type -p kde4-config &>/dev/null; then
+        kde_config_dir="$(kde4-config --path config)"
+
+    elif type -p kde-config &>/dev/null; then
+        kde_config_dir="$(kde-config --path config)"
+
+    elif [[ -d "${HOME}/.kde4" ]]; then
+        kde_config_dir="${HOME}/.kde4/share/config"
+
+    elif [[ -d "${HOME}/.kde3" ]]; then
+        kde_config_dir="${HOME}/.kde3/share/config"
+    fi
+
+    kde_config_dir="${kde_config_dir/$'/:'*}"
+}
+
+get_style() {
+    # Fix weird output when the function is run multiple times.
+    unset gtk2_theme gtk3_theme theme path
+
+    if [[ "$DISPLAY" && $os != "Mac OS X" && $os != "macOS" ]]; then
+        # Get DE if user has disabled the function.
+        ((de_run != 1)) && get_de
+
+        # Remove version from '$de'.
+        [[ $de_version == on ]] && de=${de/ *}
+
+        # Check for DE Theme.
+        case $de in
+            "KDE"* | "Plasma"*)
+                kde_config_dir
+
+                if [[ -f "${kde_config_dir}/kdeglobals" ]]; then
+                    kde_config_file="${kde_config_dir}/kdeglobals"
+
+                    kde_theme="$(grep "^${kde}" "$kde_config_file")"
+                    kde_theme="${kde_theme/*=}"
+                    if [[ "$kde" == "font" ]]; then
+                        kde_font_size="${kde_theme#*,}"
+                        kde_font_size="${kde_font_size/,*}"
+                        kde_theme="${kde_theme/,*} ${kde_theme/*,} ${kde_font_size}"
+                    fi
+                    kde_theme="$kde_theme [$de], "
+                else
+                    err "Theme: KDE config files not found, skipping."
+                fi
+            ;;
+
+            *"Cinnamon"*)
+                if type -p gsettings >/dev/null; then
+                    gtk3_theme="$(gsettings get org.cinnamon.desktop.interface "$gsettings")"
+                    gtk2_theme="$gtk3_theme"
+                fi
+            ;;
+
+            "Gnome"* | "Unity"* | "Budgie"*)
+                if type -p gsettings >/dev/null; then
+                    gtk3_theme="$(gsettings get org.gnome.desktop.interface "$gsettings")"
+                    gtk2_theme="$gtk3_theme"
+
+                elif type -p gconftool-2 >/dev/null; then
+                    gtk2_theme="$(gconftool-2 -g /desktop/gnome/interface/"$gconf")"
+                fi
+            ;;
+
+            "Mate"*)
+                gtk3_theme="$(gsettings get org.mate.interface "$gsettings")"
+                gtk2_theme="$gtk3_theme"
+            ;;
+
+            "Xfce"*)
+                type -p xfconf-query >/dev/null && \
+                    gtk2_theme="$(xfconf-query -c xsettings -p "$xfconf")"
+            ;;
+        esac
+
+        # Check for general GTK2 Theme.
+        if [[ -z "$gtk2_theme" ]]; then
+            if [[ -n "$GTK2_RC_FILES" ]]; then
+                IFS=: read -ra rc_files <<< "$GTK2_RC_FILES"
+                gtk2_theme="$(grep "^[^#]*${name}" "${rc_files[@]}")"
+            elif [[ -f "${HOME}/.gtkrc-2.0"  ]]; then
+                gtk2_theme="$(grep "^[^#]*${name}" "${HOME}/.gtkrc-2.0")"
+
+            elif [[ -f "/etc/gtk-2.0/gtkrc" ]]; then
+                gtk2_theme="$(grep "^[^#]*${name}" /etc/gtk-2.0/gtkrc)"
+
+            elif [[ -f "/usr/share/gtk-2.0/gtkrc" ]]; then
+                gtk2_theme="$(grep "^[^#]*${name}" /usr/share/gtk-2.0/gtkrc)"
+
+            fi
+
+            gtk2_theme="${gtk2_theme/*${name}*=}"
+        fi
+
+        # Check for general GTK3 Theme.
+        if [[ -z "$gtk3_theme" ]]; then
+            if [[ -f "${XDG_CONFIG_HOME}/gtk-3.0/settings.ini" ]]; then
+                gtk3_theme="$(grep "^[^#]*$name" "${XDG_CONFIG_HOME}/gtk-3.0/settings.ini")"
+
+            elif type -p gsettings >/dev/null; then
+                gtk3_theme="$(gsettings get org.gnome.desktop.interface "$gsettings")"
+
+            elif [[ -f "/etc/gtk-3.0/settings.ini" ]]; then
+                gtk3_theme="$(grep "^[^#]*$name" /etc/gtk-3.0/settings.ini)"
+
+            elif [[ -f "/usr/share/gtk-3.0/settings.ini" ]]; then
+                gtk3_theme="$(grep "^[^#]*$name" /usr/share/gtk-3.0/settings.ini)"
+            fi
+
+            gtk3_theme="${gtk3_theme/${name}*=}"
+        fi
+
+        # Trim whitespace.
+        gtk2_theme="$(trim "$gtk2_theme")"
+        gtk3_theme="$(trim "$gtk3_theme")"
+
+        # Remove quotes.
+        gtk2_theme="$(trim_quotes "$gtk2_theme")"
+        gtk3_theme="$(trim_quotes "$gtk3_theme")"
+
+        # Toggle visibility of GTK themes.
+        [[ "$gtk2" == "off" ]] && unset gtk2_theme
+        [[ "$gtk3" == "off" ]] && unset gtk3_theme
+
+        # Format the string based on which themes exist.
+        if [[ "$gtk2_theme" && "$gtk2_theme" == "$gtk3_theme" ]]; then
+            gtk3_theme+=" [GTK2/3]"
+            unset gtk2_theme
+
+        elif [[ "$gtk2_theme" && "$gtk3_theme" ]]; then
+            gtk2_theme+=" [GTK2], "
+            gtk3_theme+=" [GTK3] "
+
+        else
+            [[ "$gtk2_theme" ]] && gtk2_theme+=" [GTK2] "
+            [[ "$gtk3_theme" ]] && gtk3_theme+=" [GTK3] "
+        fi
+
+        # Final string.
+        theme="${kde_theme}${gtk2_theme}${gtk3_theme}"
+        theme="${theme%, }"
+
+        # Make the output shorter by removing "[GTKX]" from the string.
+        if [[ "$gtk_shorthand" == "on" ]]; then
+            theme="${theme// '[GTK'[0-9]']'}"
+            theme="${theme/ '[GTK2/3]'}"
+            theme="${theme/ '[KDE]'}"
+            theme="${theme/ '[Plasma]'}"
+        fi
+    fi
+}
+
+get_theme() {
+    name="gtk-theme-name"
+    gsettings="gtk-theme"
+    gconf="gtk_theme"
+    xfconf="/Net/ThemeName"
+    kde="Name"
+
+    get_style
+}
+
+get_icons() {
+    name="gtk-icon-theme-name"
+    gsettings="icon-theme"
+    gconf="icon_theme"
+    xfconf="/Net/IconThemeName"
+    kde="Theme"
+
+    get_style
+    icons="$theme"
+}
+
+get_font() {
+    name="gtk-font-name"
+    gsettings="font-name"
+    gconf="font_theme"
+    xfconf="/Gtk/FontName"
+    kde="font"
+
+    get_style
+    font="$theme"
+}
+
+get_term() {
+    # If function was run, stop here.
+    ((term_run == 1)) && return
+
+    # Workaround for macOS systems that
+    # don't support the block below.
+    case $TERM_PROGRAM in
+        "iTerm.app")    term="iTerm2" ;;
+        "Terminal.app") term="Apple Terminal" ;;
+        "Hyper")        term="HyperTerm" ;;
+        *)              term="${TERM_PROGRAM/\.app}" ;;
+    esac
+
+    # Most likely TosWin2 on FreeMiNT - quick check
+    [[ "$TERM" == "tw52" || "$TERM" == "tw100" ]] && term="TosWin2"
+    [[ "$SSH_CONNECTION" ]] && term="$SSH_TTY"
+    [[ "$WT_SESSION" ]]     && term="Windows Terminal"
+
+    # Check $PPID for terminal emulator.
+    while [[ -z "$term" ]]; do
+        parent="$(get_ppid "$parent")"
+        [[ -z "$parent" ]] && break
+        name="$(get_process_name "$parent")"
+
+        case ${name// } in
+            "${SHELL/*\/}"|*"sh"|"screen"|"su"*|"newgrp") ;;
+
+            "login"*|*"Login"*|"init"|"(init)")
+                term="$(tty)"
+            ;;
+
+            "ruby"|"1"|"tmux"*|"systemd"|"sshd"*|"python"*|\
+            "USER"*"PID"*|"kdeinit"*|"launchd"*|"bwrap")
+                break
+            ;;
+
+            "gnome-terminal-") term="gnome-terminal" ;;
+            "urxvtd")          term="urxvt" ;;
+            *"nvim")           term="Neovim Terminal" ;;
+            *"NeoVimServer"*)  term="VimR Terminal" ;;
+
+            *)
+                # Fix issues with long process names on Linux.
+                [[ $os == Linux ]] && term=$(realpath "/proc/$parent/exe")
+
+                term="${name##*/}"
+
+                # Fix wrapper names in Nix.
+                [[ $term == .*-wrapped ]] && {
+                   term="${term#.}"
+                   term="${term%-wrapped}"
+                }
+            ;;
+        esac
+    done
+
+    # Log that the function was run.
+    term_run=1
+}
+
+get_term_font() {
+    ((term_run != 1)) && get_term
+
+    case $term in
+        "ghostty"*) term_font=$(ghostty +show-config | awk -F' = ' '/^font-family =/ {print $2; exit}') ;;
+        "kitty"*) term_font=$(awk '/^font_family/ {$1=""; print; exit}' \
+                              "$XDG_CONFIG_HOME/kitty/kitty.conf") ;;
+        "alacritty"*) term_font=$(awk -F'"' '/family/ {print $2; exit}' \
+                                  "$XDG_CONFIG_HOME/alacritty/alacritty.toml") ;;
+        "xfce4-terminal") term_font=$(awk -F= '/^FontName/ {print $2}' \
+                                      "$XDG_CONFIG_HOME/xfce4/terminal/terminalrc") ;;
+        "gnome-terminal"*) term_font=$(gsettings get org.gnome.desktop.interface monospace-font-name) ;;
+    esac
+
+    term_font=$(trim_quotes "$term_font")
+}
+
+get_cpu() {
+    local cpu_file=/proc/cpuinfo speed cores
+    cpu=$(awk -F '\\s*: | @' '/model name|Hardware/ {print $2; exit}' "$cpu_file")
+    speed=$(cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq)
+    cores=$(grep -c "^processor" "$cpu_file")
+
+    cpu=${cpu//(TM)}
+    cpu=${cpu//(R)}
+    cpu=${cpu//CPU}
+    cpu=${cpu//Processor}
+    cpu=${cpu//[0-9]-Core}
+    cpu=${cpu//Core / }
+    cpu=${cpu//with Radeon * Graphics}
+
+    [[ $cpu_cores != off ]] && cpu+=" ($cores)"
+    [[ $cpu_speed != off && $speed ]] &&
+        cpu+=" @ $(awk -v s="$speed" 'BEGIN {printf "%.3f", s / 1000000}')GHz"
+}
+
+get_gpu() {
+    local gpus line brand
+    type -p lspci >/dev/null || return
+
+    IFS=$'\n' read -d "" -ra gpus <<< "$(lspci -mm |
+        awk -F '\"|\" \"|\\(' \
+            '/"Display|"3D|"VGA/ {
+                print $3 " " ($(NF-1) ~ /^$|^Device [[:xdigit:]]+$/ ? $4 : $(NF-1))
+            }')"
+
+    for gpu in "${gpus[@]}"; do
+        case $gpu in
+            *"Advanced"*)
+                brand="AMD"
+                gpu=${gpu/*\[AMD\/ATI\] }
+                gpu=${gpu/*\[}
+                gpu=${gpu/\]*}
+                gpu="$brand $gpu"
+            ;;
+            *"NVIDIA"*)
+                gpu=${gpu/*\[}
+                gpu=${gpu/\]*}
+                gpu="NVIDIA $gpu"
+            ;;
+            *"Intel"*)
+                gpu=${gpu/*Intel/Intel}
+                gpu=${gpu/\(R\)}
+                gpu=${gpu/Corporation}
+                gpu=${gpu/ \(*}
+                gpu=${gpu/Integrated Graphics Controller}
+            ;;
+        esac
+
+        [[ $gpu_brand == off ]] && gpu=${gpu/@(AMD|NVIDIA|Intel) }
+        prin "${subtitle}" "$gpu"
+    done
+}
+
+get_memory() {
+    local a b total avail label=MiB
+    while IFS=":" read -r a b; do
+        case $a in
+            MemTotal) total=${b/kB} ;;
+            MemAvailable) avail=${b/kB} ;;
+        esac
+    done < /proc/meminfo
+
+    local used=$(((total - avail) / 1024))
+    total=$((total / 1024))
+    local perc=$((used * 100 / total))
+
+    [[ $memory_unit == gib ]] && {
+        used=$(awk -v v="$used" 'BEGIN {printf "%.2f", v / 1024}')
+        total=$(awk -v v="$total" 'BEGIN {printf "%.2f", v / 1024}')
+        label=GiB
+    }
+
+    memory="${used}${label} / ${total}${label}"
+    [[ $memory_percent == on ]] && memory+=" (${perc}%)"
+}
+
+get_disk() {
+    local line
+    while read -r line; do
+        read -ra d <<< "$line"
+        prin "$subtitle (${d[5]})" "${d[2]} / ${d[1]} (${d[4]})"
+    done < <(df -P -h "${disk_show[@]:-/}" | tail -n +2)
+}
+
+get_battery() {
+    for bat in /sys/class/power_supply/BAT*; do
+        [[ -r $bat/capacity ]] &&
+            prin "$subtitle" "$(< "$bat/capacity")% [$(< "$bat/status")]"
+    done
+    prin=1
+}
+
+get_local_ip() {
+    local_ip=$(ip route get 1 | awk -F'src' '{print $2; exit}')
+    local_ip=${local_ip/uid*}
+}
+
+get_public_ip() {
+    if type -p curl >/dev/null; then
+        public_ip=$(curl -L --max-time "$public_ip_timeout" "$public_ip_host")
+    elif type -p wget >/dev/null; then
+        public_ip=$(wget -T "$public_ip_timeout" -qO- "$public_ip_host")
+    fi
+}
+
+get_cols() {
+    local blocks blocks2 cols
+
+    if [[ "$color_blocks" == "on" ]]; then
+        # Convert the width to space chars.
+        printf -v block_width "%${block_width}s"
+
+        # Generate the string.
+        for ((block_range[0]; block_range[0]<=block_range[1]; block_range[0]++)); do
+            case ${block_range[0]} in
+                [0-7])
+                    printf -v blocks  '%b\e[3%bm\e[4%bm%b' \
+                        "$blocks" "${block_range[0]}" "${block_range[0]}" "$block_width"
+                ;;
+
+                *)
+                    printf -v blocks2 '%b\e[38;5;%bm\e[48;5;%bm%b' \
+                        "$blocks2" "${block_range[0]}" "${block_range[0]}" "$block_width"
+                ;;
+            esac
+        done
+
+        # Convert height into spaces.
+        printf -v block_spaces "%${block_height}s"
+
+        # Convert the spaces into rows of blocks.
+        [[ "$blocks"  ]] && cols+="${block_spaces// /${blocks}[mnl}"
+        [[ "$blocks2" ]] && cols+="${block_spaces// /${blocks2}[mnl}"
+
+        # Add newlines to the string.
+        cols=${cols%%nl}
+        cols=${cols//nl/
+[${text_padding}C${zws}}
+
+        # Add block height to info height.
+        ((info_height+=block_range[1]>7?block_height+2:block_height+1))
+
+        case $col_offset in
+            "auto") printf '\n\e[%bC%b\n' "$text_padding" "${zws}${cols}" ;;
+            *) printf '\n\e[%bC%b\n' "$col_offset" "${zws}${cols}" ;;
+        esac
+    fi
+
+    unset -v blocks blocks2 cols
+
+    # Tell info() that we printed manually.
+    prin=1
+}
+
+# LOGO
+
+get_nox_ascii() {
+    read -rd '' ascii_data <<'LOGO'
+          :===+*%%%%+==:.
+     :==#%%%#############%*=:
+    *==------:*%%#########%#%*
+  .:.            :=%#########%@-
+     .-=*##*+==:    :=%########%%:
+  :*%%%%%%==..::::    -%%#######%%=
+ -#@@@##%              .%########%@:
+:%@@%#%%-               *#########%*
+#%@@%#%-                :%########%%
+#%@@##%#                :%########%%
+-%%%##%%-               +%#######%#+
+ +%%#%##%               %##########=
+  :+%%###%==:::::.    :%#########%+
+     -=+*#**+==:    :=%#########%=
+  ...            :=%%#########%+
+    =+-.      -*%%###########+
+     .-+#%#%%%%##########%#=.
+         .:==+*%%%%%*===:
+LOGO
+}
+
+print_ascii() {
+    if [[ -f $image_source ]]; then
+        ascii_data=$(< "$image_source")
+    else
+        get_nox_ascii
+    fi
+
+    LC_ALL="$sys_locale"
+    while IFS=$'\n' read -r line; do
+        ((++lines,${#line}>ascii_len)) && ascii_len=${#line}
+    done <<< "${ascii_data//\$\{??\}}"
+
+    ascii_data=${ascii_data//\$\{c1\}/$c1}
+    ((text_padding=ascii_len+gap))
+    printf '%b\n' "$c1$ascii_data${reset}"
+    LC_ALL=C
+
+    # Move the cursor back up so the info prints beside the logo.
+    printf '\e[%sA\e[9999999D' "${lines:-0}"
+}
+
+# TEXT FORMATTING
+
+info() {
+    # Save subtitle value.
+    [[ "$2" ]] && subtitle="$1"
+
+    # Make sure that $prin is unset.
+    unset -v prin
+
+    # Call the function.
+    "get_${2:-$1}"
+
+    # If the get_func function called 'prin' directly, stop here.
+    [[ "$prin" ]] && return
+
+    # Update the variable.
+    if [[ "$2" ]]; then
+        output="$(trim "${!2}")"
+    else
+        output="$(trim "${!1}")"
+    fi
+
+    if [[ "$2" && "${output// }" ]]; then
+        prin "$1" "$output"
+
+    elif [[ "${output// }" ]]; then
+        prin "$output"
+
+    else
+        err "Info: Couldn't detect ${1}."
+    fi
+
+    unset -v subtitle
+}
+
+prin() {
+    # If $2 doesn't exist we format $1 as info.
+    if [[ "$(trim "$1")" && "$2" ]]; then
+        [[ "$json" ]] && { printf '    %s\n' "\"${1}\": \"${2}\","; return; }
+
+        string="${1}${2:+: $2}"
+    else
+        string="${2:-$1}"
+        local subtitle_color="$info_color"
+    fi
+
+    string="$(trim "${string//$'\e[0m'}")"
+    length="$(strip_sequences "$string")"
+    length="${#length}"
+
+    # Format the output.
+    string="${string/:/${reset}${colon_color}${separator:=:}${info_color}}"
+    string="${subtitle_color}${bold}${string}"
+
+    # Print the info.
+    printf '%b\n' "${text_padding:+\e[${text_padding}C}${zws}${string//\\n}${reset} "
+
+    # Calculate info height.
+    ((++info_height))
+
+    # Log that prin was used.
+    prin=1
+}
+
+get_underline() {
+    [[ "$underline_enabled" == "on" ]] && {
+        printf -v underline "%${length}s"
+        printf '%b%b\n' "${text_padding:+\e[${text_padding}C}${zws}${underline_color}" \
+                        "${underline// /$underline_char}${reset} "
+    }
+
+    ((++info_height))
+    length=
+    prin=1
+}
+
+get_bold() {
+    case $ascii_bold in
+        "on")  ascii_bold='\e[1m' ;;
+        "off") ascii_bold="" ;;
+    esac
+
+    case $bold in
+        "on")  bold='\e[1m' ;;
+        "off") bold="" ;;
+    esac
+}
+
+trim() {
+    set -f
+    # shellcheck disable=2048,2086
+    set -- $*
+    printf '%s\n' "${*//[[:space:]]/}"
+    set +f
+}
+
+trim_quotes() {
+    trim_output="${1//\'}"
+    trim_output="${trim_output//\"}"
+    printf "%s" "$trim_output"
+}
+
+strip_sequences() {
+    strip="${1//$'\e['3[0-9]m}"
+    strip="${strip//$'\e['[0-9]m}"
+    strip="${strip//\\e\[[0-9]m}"
+    strip="${strip//$'\e['38\;5\;[0-9]m}"
+    strip="${strip//$'\e['38\;5\;[0-9][0-9]m}"
+    strip="${strip//$'\e['38\;5\;[0-9][0-9][0-9]m}"
+
+    printf '%s\n' "$strip"
+}
+
+# COLORS
+
+set_colors() {
+    c1="$(color "$1")${ascii_bold}"
+
+    if [[ ${colors[0]} == distro ]]; then
+        title_color=$(color "$1")
+        subtitle_color=$(color "$1")
+        at_color=$reset underline_color=$reset colon_color=$reset info_color=$reset
+    else
+        title_color=$(color "${colors[0]}")
+        at_color=$(color "${colors[1]}")
+        underline_color=$(color "${colors[2]}")
+        subtitle_color=$(color "${colors[3]}")
+        colon_color=$(color "${colors[4]}")
+        info_color=$(color "${colors[5]}")
+    fi
+}
+
+color() {
+    case $1 in
+        [0-6])    printf '%b\e[3%sm'   "$reset" "$1" ;;
+        7 | "fg") printf '\e[37m%b'    "$reset" ;;
+        *)        printf '\e[38;5;%bm' "$1" ;;
+    esac
+}
+
+# OTHER
+
+err() {
+    err+="$(color 1)[!]${reset} $1
+"
+}
+
+get_user_config() {
+    if [[ -f $config_file ]]; then
+        source "$config_file"
+        err "Config: Sourced user config. (${config_file})"
+        return
+    fi
+
+    config_file="${XDG_CONFIG_HOME}/noxfetch/config.conf"
+
+    if [[ -f $config_file ]]; then
+        source "$config_file"
+        err "Config: Sourced user config. (${config_file})"
+    elif [[ -z $no_config ]]; then
+        # The config file doesn't exist, create it.
+        mkdir -p "${XDG_CONFIG_HOME}/noxfetch/"
+        printf '%s\n' "$config" > "$config_file"
+    fi
+}
+
+dynamic_prompt() {
+    # If the ascii art is taller than the info.
+    ((lines=lines>info_height?lines-info_height+1:1))
+    printf -v nlines "%${lines}s"
+    printf "%b" "${nlines// /\\n}"
+}
+
+cache_uname() {
+    IFS=" " read -ra uname <<< "$(uname -srm)"
+    kernel_name=${uname[0]}
+    kernel_version=${uname[1]}
+    kernel_machine=${uname[2]}
+}
+
+get_ppid() {
+    # Get parent process ID of PID.
+    case $os in
+        "Windows")
+            ppid="$(ps -p "${1:-$PPID}" | awk '{printf $2}')"
+            ppid="${ppid/PPID}"
+        ;;
+
+        "Linux")
+            ppid="$(grep -i -F "PPid:" "/proc/${1:-$PPID}/status")"
+            ppid="$(trim "${ppid/PPid:}")"
+        ;;
+
+        *)
+            ppid="$(ps -p "${1:-$PPID}" -o ppid=)"
+        ;;
+    esac
+
+    printf "%s" "$ppid"
+}
+
+get_process_name() {
+    # Get PID name.
+    case $os in
+        "Windows")
+            name="$(ps -p "${1:-$PPID}" | awk '{printf $8}')"
+            name="${name/COMMAND}"
+            name="${name/*\/}"
+        ;;
+
+        "Linux")
+            name="$(< "/proc/${1:-$PPID}/comm")"
+        ;;
+
+        *)
+            name="$(ps -p "${1:-$PPID}" -o comm=)"
+        ;;
+    esac
+
+    printf "%s" "$name"
+}
+
+usage() { printf '%s\n' "\
+Usage: noxfetch [options]
+
+    --config /path/to/config    Use a custom config file
+    --no_config                 Don't create the user config file
+    --print_config              Print the default config file
+    --source /path/to/ascii     Use a custom logo
+    --version                   Show version
+    -v                          Show error messages
+    --help                      Show this help"
+    exit
+}
+
+get_args() {
+    [[ "$*" != *--config* && "$*" != *--no_config* ]] && get_user_config
+
+    while [[ $1 ]]; do
+        case $1 in
+            "--config") config_file=$2; get_user_config ;;
+            "--no_config") no_config="on" ;;
+            "--print_config") printf '%s\n' "$config"; exit ;;
+            "--source") image_source=$2 ;;
+            "--version") printf '%s\n' "NoxFetch $version"; exit ;;
+            "-v") verbose="on" ;;
+            "--help") usage ;;
+        esac
+        shift
+    done
+}
+
+main() {
+    cache_uname
+    os=Linux
+
+    # Load default config.
+    eval "$config"
+
+    get_args "$@"
+    [[ $verbose != on ]] && exec 2>/dev/null
+    get_bold
+    set_colors "${ascii_colors[@]}"
+
+    # If the script exits for any reason, unhide the cursor.
+    trap 'printf "\e[?25h\e[?7h"' EXIT
+    # Hide the cursor and disable line wrap.
+    printf '\e[?25l\e[?7l'
+
+    print_ascii
+    print_info
+    dynamic_prompt
+
+    [[ $verbose == on ]] && printf '%b\033[m' "$err" >&2
+    return 0
+}
+
+main "$@"
